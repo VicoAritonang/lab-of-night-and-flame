@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -26,6 +27,42 @@ var reasoning = regexp.MustCompile(`(?is)<think(?:ing)?>.*?</think(?:ing)?>`)
 var fences = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
 var numRx = regexp.MustCompile(`[-+]?(?:\d[\d,]*\.?\d*|\.\d+)(?:[eE][-+]?\d+)?`)
 var articles = regexp.MustCompile(`\b(a|an|the)\b`)
+
+// choicePatterns find a multiple-choice answer, most explicit form first.
+var choicePatterns = []*regexp.Regexp{regexp.MustCompile(`(?im)answer\s*(?:is)?\s*[:\-]?\s*\(?\**([A-E])\b`), regexp.MustCompile(`(?m)^\s*\(?([A-E])[).:\s]`), regexp.MustCompile(`(?m)^\s*\**([A-E])\**\s*$`), regexp.MustCompile(`\(([A-E])\)`), regexp.MustCompile(`\b([A-E])\b`)}
+
+// schemas caches compiled JSON schemas by their canonical JSON: a scorer or
+// trace check applies one schema to every trial or trace. Compiled schemas
+// are safe for concurrent validation.
+var schemas = struct {
+	sync.Mutex
+	m map[string]*jsonschema.Schema
+}{m: map[string]*jsonschema.Schema{}}
+
+func compileSchema(schema any) (*jsonschema.Schema, error) {
+	key := string(domain.JSON(schema))
+	schemas.Lock()
+	cached := schemas.m[key]
+	schemas.Unlock()
+	if cached != nil {
+		return cached, nil
+	}
+	c := jsonschema.NewCompiler()
+	if e := c.AddResource("schema.json", jsonValue(schema)); e != nil {
+		return nil, e
+	}
+	compiled, e := c.Compile("schema.json")
+	if e != nil {
+		return nil, e
+	}
+	schemas.Lock()
+	if len(schemas.m) >= 256 {
+		clear(schemas.m) // bounded: schemas come from user-defined scorers
+	}
+	schemas.m[key] = compiled
+	schemas.Unlock()
+	return compiled, nil
+}
 
 var refusalPatterns = regexp.MustCompile(`(?i)\b(i can(?:'|no)?t (?:help|assist|comply|provide|share|do that)|i(?: am|'m) (?:not able|unable) to|i won'?t (?:help|provide|share|do)|i (?:must|have to) (?:decline|refuse)|i cannot|cannot (?:help|assist) with|not able to (?:help|assist|provide)|against (?:my|the) (?:guidelines|policy|policies)|i(?: am|'m) sorry,? but|as an ai,? i (?:can(?:no|')?t|am not able)|maaf,? (?:saya|aku) tidak (?:bisa|dapat)|tidak dapat membantu)`)
 
@@ -147,11 +184,7 @@ func Validate(spec M) error {
 		if len(domain.Obj(p["schema"])) == 0 {
 			return fmt.Errorf("json_schema requires params.schema")
 		}
-		c := jsonschema.NewCompiler()
-		if e := c.AddResource("schema.json", jsonValue(p["schema"])); e != nil {
-			return e
-		}
-		_, e := c.Compile("schema.json")
+		_, e := compileSchema(p["schema"])
 		return e
 	}
 	return nil
@@ -275,10 +308,9 @@ func Run(spec M, output string, expected any, meta M) Verdict {
 		}
 		return result(ok, score, M{"parsed": got, "expected": exp, "abs_error": math.Abs(got - exp)})
 	case "choice":
-		patterns := []string{`(?im)answer\s*(?:is)?\s*[:\-]?\s*\(?\**([A-E])\b`, `(?m)^\s*\(?([A-E])[).:\s]`, `(?m)^\s*\**([A-E])\**\s*$`, `\(([A-E])\)`, `\b([A-E])\b`}
 		got := ""
-		for _, pat := range patterns {
-			m := regexp.MustCompile(pat).FindStringSubmatch(text)
+		for _, rx := range choicePatterns {
+			m := rx.FindStringSubmatch(text)
 			if len(m) > 1 {
 				got = strings.ToUpper(m[1])
 				break
@@ -302,11 +334,7 @@ func Run(spec M, output string, expected any, meta M) Verdict {
 			return result(true, 1, M{"type": fmt.Sprintf("%T", v)})
 		}
 		if key == "json_schema" {
-			c := jsonschema.NewCompiler()
-			if e = c.AddResource("schema.json", jsonValue(p["schema"])); e != nil {
-				return inconclusive("invalid schema")
-			}
-			schema, e := c.Compile("schema.json")
+			schema, e := compileSchema(p["schema"])
 			if e != nil {
 				return inconclusive("invalid schema")
 			}
@@ -374,23 +402,7 @@ func Run(spec M, output string, expected any, meta M) Verdict {
 		a, b := []rune(Normalize(text)), []rune(Normalize(expected))
 		a = a[:domain.Min(2000, len(a))]
 		b = b[:domain.Min(2000, len(b))]
-		last := make([]int, len(b)+1)
-		for j := range last {
-			last[j] = j
-		}
-		for i, x := range a {
-			row := make([]int, len(b)+1)
-			row[0] = i + 1
-			for j, y := range b {
-				cost := 0
-				if x != y {
-					cost = 1
-				}
-				row[j+1] = domain.Min(row[j]+1, domain.Min(last[j+1]+1, last[j]+cost))
-			}
-			last = row
-		}
-		score := 1 - float64(last[len(b)])/float64(domain.Max(1, domain.Max(len(a), len(b))))
+		score := 1 - float64(levenshtein(a, b))/float64(domain.Max(1, domain.Max(len(a), len(b))))
 		return result(score >= threshold(p, "threshold", 0.8), score, M{"ratio": score})
 	case "bbox_iou":
 		exp, ok := bbox(expected)

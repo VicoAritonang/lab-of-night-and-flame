@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 type M = domain.M
@@ -34,40 +35,84 @@ type ProtocolError struct{ Code, Message string }
 
 func (e *ProtocolError) Error() string { return e.Message }
 func bad(code, msg string) error       { return &ProtocolError{code, msg} }
+
+var secretEnv = [...]string{"ARL_AUTH_TOKEN", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "NEON_DB_URL"}
+
+// Redact returns a copy of v with sensitive keys masked and configured secret
+// values removed from every string. The secrets are read once per call, not
+// once per string.
 func Redact(v any) any {
+	secrets := make([]string, 0, len(secretEnv))
+	for _, key := range secretEnv {
+		if secret := os.Getenv(key); secret != "" {
+			secrets = append(secrets, secret)
+		}
+	}
+	return redact(v, secrets)
+}
+func redact(v any, secrets []string) any {
 	switch x := v.(type) {
 	case map[string]any:
-		out := M{}
+		out := make(M, len(x))
 		for k, v := range x {
-			if sensitive.MatchString(k) {
+			if sensitiveKey(k) {
 				out[k] = "[REDACTED]"
 			} else {
-				out[k] = Redact(v)
+				out[k] = redact(v, secrets)
 			}
 		}
 		return out
 	case []M:
 		a := make([]any, len(x))
 		for i, v := range x {
-			a[i] = Redact(v)
+			a[i] = redact(v, secrets)
 		}
 		return a
 	case []any:
 		a := make([]any, len(x))
 		for i, v := range x {
-			a[i] = Redact(v)
+			a[i] = redact(v, secrets)
 		}
 		return a
 	case string:
-		for _, key := range []string{"ARL_AUTH_TOKEN", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "NEON_DB_URL"} {
-			if secret := os.Getenv(key); secret != "" {
-				x = strings.ReplaceAll(x, secret, "[REDACTED]")
-			}
+		for _, secret := range secrets {
+			x = strings.ReplaceAll(x, secret, "[REDACTED]")
 		}
 		return x
 	default:
 		return v
 	}
+}
+
+// sensitiveKey is the `sensitive` pattern without the regexp engine for ASCII
+// keys (practically all of them); other keys keep the regexp so its Unicode
+// case folding still applies.
+func sensitiveKey(k string) bool {
+	var buf [64]byte
+	if len(k) > len(buf) {
+		return sensitive.MatchString(k)
+	}
+	b := buf[:len(k)]
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if c >= 0x80 {
+			return sensitive.MatchString(k)
+		}
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	l := string(b) // does not escape: the compiler keeps it on the stack
+	if strings.Contains(l, "authorization") || strings.Contains(l, "password") || strings.Contains(l, "secret") || strings.Contains(l, "cookie") || strings.Contains(l, "resume_hash") {
+		return true
+	}
+	for _, key := range [...]string{"apikey", "api_key", "api-key"} {
+		if strings.Contains(l, key) {
+			return true
+		}
+	}
+	return l == "token" || strings.HasSuffix(l, "_token")
 }
 func CheckConfig(raw M) (M, error) {
 	for k := range raw {
@@ -220,7 +265,34 @@ func finite(v any, nonnegative bool) bool {
 	n := domain.Num(v)
 	return !math.IsInf(n, 0) && !math.IsNaN(n) && (!nonnegative || n >= 0)
 }
+
+// configTTL bounds how long another process's configuration change can take
+// to reach this one; changes made through this process apply at once.
+const configTTL = 2 * time.Second
+
+type cachedConfig struct {
+	value   M
+	expires time.Time
+}
+
+var configCache sync.Map // project → cachedConfig
+
+// Config is the project's Agent lab configuration (pricing, default checks).
+// It is read on every ingested event, so it is cached briefly; treat the
+// result as read-only.
 func Config(ctx context.Context, s *store.Store) M {
+	if c, ok := configCache.Load(s.Project); ok && time.Now().Before(c.(cachedConfig).expires) {
+		return c.(cachedConfig).value
+	}
+	out := loadConfig(ctx, s)
+	configCache.Store(s.Project, cachedConfig{out, time.Now().Add(configTTL)})
+	return out
+}
+
+// InvalidateConfig drops the cached configuration after it was changed.
+func InvalidateConfig(project string) { configCache.Delete(project) }
+
+func loadConfig(ctx context.Context, s *store.Store) M {
 	m, e := s.Get(ctx, "settings", "agent_lab")
 	if e != nil {
 		m = M{}
@@ -500,8 +572,7 @@ func Validate(msg M) error {
 	if d["score"] != nil && !finite(d["score"], false) {
 		return bad("invalid_data", "score must be finite")
 	}
-	required := map[string][]string{"graph.node": {"node_id"}, "graph.visit": {"node_id"}, "graph.edge": {"source", "target"}, "tool.call": {"tool", "call_id"}, "tool.result": {"call_id"}, "cost.record": {"billing_id"}, "evaluation": {"name"}}
-	for _, key := range required[event] {
+	for _, key := range requiredData[event] {
 		v, ok := d[key].(string)
 		if !ok || v == "" || len(v) > 200 {
 			return bad("invalid_data", key+" must be a nonempty string")
@@ -595,6 +666,9 @@ func Validate(msg M) error {
 	}
 	return nil
 }
+
+var requiredData = map[string][]string{"graph.node": {"node_id"}, "graph.visit": {"node_id"}, "graph.edge": {"source", "target"}, "tool.call": {"tool", "call_id"}, "tool.result": {"call_id"}, "cost.record": {"billing_id"}, "evaluation": {"name"}}
+
 func price(d, config M) (M, error) {
 	out := domain.Copy(d)
 	if out["amount_usd"] != nil {
@@ -676,38 +750,102 @@ func IngestWith(ctx context.Context, s *store.Store, sid string, msg M, opts Ing
 	}
 	config := Config(ctx, s)
 	clean := domain.Obj(Redact(msg))
-	digest := domain.Hash(clean)
+	// The client digest covers the event as received; the stored JSON is the
+	// same bytes unless pricing rewrites a cost record below.
+	encoded := domain.JSON(clean)
+	sum := sha256.Sum256(encoded)
+	digest := hex.EncodeToString(sum[:])
 	d := domain.Obj(clean["data"])
 	event := domain.Str(clean["event"])
-	tx, e := s.Pool.Begin(ctx)
+	images := []any{}
+	for _, part := range domain.Maps(d["content"]) {
+		if part["type"] == "image" {
+			images = append(images, part["artifact"])
+		}
+	}
+
+	// An event costs two database round trips. The first pipelines BEGIN and
+	// every read the checks below need: it locks the session (events of one
+	// session are ingested in order) while renewing its lease, and locks the
+	// run. The second writes the event and commits. Socket round trips, not
+	// computation, dominated the ingestion CPU of both the lab and PostgreSQL.
+	conn, e := s.Pool.Acquire(ctx)
 	if e != nil {
 		return nil, e
 	}
-	defer tx.Rollback(ctx)
-	var profile M
-	if e = tx.QueryRow(ctx, "SELECT config FROM arl.sessions WHERE id=$1 AND project_id=$2 FOR UPDATE", sid, s.Project).Scan(&profile); e != nil {
-		return nil, e
+	// A connection released inside a transaction is closed by the pool, so a
+	// failed ROLLBACK cannot leak one.
+	defer conn.Release()
+	committed := false
+	defer func() {
+		if !committed {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_, _ = conn.Exec(rctx, "ROLLBACK")
+			cancel()
+		}
+	}()
+	lease := "UPDATE arl.sessions SET last_seen=now(),connected_until=now()+interval '50 seconds' WHERE id=$1 AND project_id=$2 RETURNING config"
+	if opts.Passive {
+		lease = "UPDATE arl.sessions SET last_seen=now() WHERE id=$1 AND project_id=$2 RETURNING config"
 	}
+	reads := &pgx.Batch{}
+	reads.Queue("BEGIN")
+	reads.Queue(lease, sid, s.Project)
+	reads.Queue("SELECT client_digest,trace_id,ordinal FROM arl.trace_events WHERE session_id=$1 AND event_id=$2", sid, clean["event_id"])
+	reads.Queue("SELECT id,status,event_count,total_bytes FROM arl.traces WHERE session_id=$1 AND external_id=$2 FOR UPDATE", sid, clean["run_id"])
+	if event == "cost.record" {
+		// The billing IDs of the run locked above.
+		reads.Queue("SELECT EXISTS(SELECT 1 FROM arl.trace_events e JOIN arl.traces t ON t.id=e.trace_id WHERE t.session_id=$1 AND t.external_id=$2 AND e.billing_id=$3)", sid, clean["run_id"], d["billing_id"])
+	}
+	for _, digest := range images {
+		reads.Queue("SELECT EXISTS(SELECT 1 FROM arl.artifacts WHERE project_id=$1 AND digest=$2)", s.Project, digest)
+	}
+	var profile M
 	var previousID, previousTrace string
 	var previousOrd int64
-	e = tx.QueryRow(ctx, "SELECT client_digest,trace_id,ordinal FROM arl.trace_events WHERE session_id=$1 AND event_id=$2", sid, clean["event_id"]).Scan(&previousID, &previousTrace, &previousOrd)
-	if e == nil {
+	var rid, status string
+	var count int
+	var total int64
+	var billed bool
+	stored := make([]bool, len(images))
+	br := conn.SendBatch(ctx, reads)
+	_, profileErr := br.Exec()
+	if profileErr == nil {
+		profileErr = br.QueryRow().Scan(&profile)
+	}
+	dupErr := br.QueryRow().Scan(&previousID, &previousTrace, &previousOrd)
+	runErr := br.QueryRow().Scan(&rid, &status, &count, &total)
+	var billingErr error
+	if event == "cost.record" {
+		billingErr = br.QueryRow().Scan(&billed)
+	}
+	var artifactErr error
+	for i := range images {
+		if err := br.QueryRow().Scan(&stored[i]); err != nil && artifactErr == nil {
+			artifactErr = err
+		}
+	}
+	if err := br.Close(); err != nil && profileErr == nil {
+		profileErr = err
+	}
+	// The checks keep the order of the one-query-at-a-time version.
+	if profileErr != nil {
+		return nil, profileErr
+	}
+	if dupErr == nil {
 		if previousID != digest {
 			return nil, bad("event_conflict", "event_id already used for another payload")
 		}
 		return M{"type": "ack", "event_id": clean["event_id"], "run_id": clean["run_id"], "trace_id": previousTrace, "ordinal": previousOrd, "duplicate": true}, nil
 	}
-	if !errors.Is(e, pgx.ErrNoRows) {
-		return nil, e
+	if !errors.Is(dupErr, pgx.ErrNoRows) {
+		return nil, dupErr
 	}
 	if !domain.Has(domain.Strings(profile["phases"]), domain.Str(clean["phase"])) {
 		return nil, bad("unknown_phase", "phase was not declared in handshake")
 	}
-	var rid, status string
-	var count int
-	var total int64
-	e = tx.QueryRow(ctx, "SELECT id,status,event_count,total_bytes FROM arl.traces WHERE session_id=$1 AND external_id=$2 FOR UPDATE", sid, clean["run_id"]).Scan(&rid, &status, &count, &total)
-	if errors.Is(e, pgx.ErrNoRows) {
+	writes := &pgx.Batch{}
+	if errors.Is(runErr, pgx.ErrNoRows) {
 		if event != "run.start" {
 			return nil, bad("run_not_started", "Send run.start first")
 		}
@@ -733,12 +871,9 @@ func IngestWith(ctx context.Context, s *store.Store, sid string, msg M, opts Ing
 			tags = []string{}
 		}
 		status = "running"
-		_, e = tx.Exec(ctx, "INSERT INTO arl.traces(id,project_id,session_id,external_id,name,checks,started_at,thread_id,user_id,tags,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)", rid, s.Project, sid, clean["run_id"], name, domain.JSONB(checks), started, thread, user, tags, opts.Source)
-		if e != nil {
-			return nil, e
-		}
-	} else if e != nil {
-		return nil, e
+		writes.Queue("INSERT INTO arl.traces(id,project_id,session_id,external_id,name,checks,started_at,thread_id,user_id,tags,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)", rid, s.Project, sid, clean["run_id"], name, domain.JSONB(checks), started, thread, user, tags, opts.Source)
+	} else if runErr != nil {
+		return nil, runErr
 	} else {
 		if event == "run.start" {
 			return nil, bad("run_exists", "Use a new run_id")
@@ -747,7 +882,7 @@ func IngestWith(ctx context.Context, s *store.Store, sid string, msg M, opts Ing
 			return nil, bad("run_closed", "run.end is final; use another run_id")
 		}
 	}
-	size := len(domain.JSONB(clean))
+	size := len(encoded)
 	if (count >= MaxEvents || total+int64(size) > MaxTraceBytes) && event != "run.end" {
 		return nil, bad("trace_limit", "Trace limit reached; run.end is still allowed")
 	}
@@ -758,32 +893,24 @@ func IngestWith(ctx context.Context, s *store.Store, sid string, msg M, opts Ing
 			return nil, e
 		}
 		billing = d["billing_id"]
-		var exists bool
-		if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM arl.trace_events WHERE trace_id=$1 AND billing_id=$2)", rid, billing).Scan(&exists); e != nil {
-			return nil, e
+		if billingErr != nil {
+			return nil, billingErr
 		}
-		if exists {
+		if billed {
 			return nil, bad("billing_conflict", "billing_id must be unique; resend original event_id for retry")
 		}
 		clean["data"] = d
+		encoded = domain.JSON(clean)
 	}
-	for _, part := range domain.Maps(d["content"]) {
-		if part["type"] == "image" {
-			var exists bool
-			if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM arl.artifacts WHERE project_id=$1 AND digest=$2)", s.Project, part["artifact"]).Scan(&exists); e != nil {
-				return nil, e
-			}
-			if !exists {
-				return nil, bad("missing_artifact", "Upload image using POST /api/artifacts first")
-			}
+	if artifactErr != nil {
+		return nil, artifactErr
+	}
+	for _, ok := range stored {
+		if !ok {
+			return nil, bad("missing_artifact", "Upload image using POST /api/artifacts first")
 		}
 	}
 	now := domain.Now()
-	var ordinal int64
-	e = tx.QueryRow(ctx, "INSERT INTO arl.trace_events(session_id,trace_id,event_id,client_digest,kind,phase,billing_id,received_at,event) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ordinal", sid, rid, clean["event_id"], digest, event, clean["phase"], billing, now, domain.JSONB(clean)).Scan(&ordinal)
-	if e != nil {
-		return nil, e
-	}
 	// A late event (status already final) leaves status and finish time alone.
 	keep := status != "running"
 	var finished, duration any
@@ -801,24 +928,36 @@ func IngestWith(ctx context.Context, s *store.Store, sid string, msg M, opts Ing
 		}
 	}
 	r := rollupOf(event, d)
-	_, e = tx.Exec(ctx, `UPDATE arl.traces SET status=CASE WHEN $5 THEN status ELSE $2 END,finished_at=CASE WHEN $5 THEN finished_at ELSE $3::float8 END,
+	newRun := writes.Len() == 1
+	writes.Queue("INSERT INTO arl.trace_events(session_id,trace_id,event_id,client_digest,kind,phase,billing_id,received_at,event) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ordinal", sid, rid, clean["event_id"], digest, event, clean["phase"], billing, now, string(encoded))
+	writes.Queue(`UPDATE arl.traces SET status=CASE WHEN $5 THEN status ELSE $2 END,finished_at=CASE WHEN $5 THEN finished_at ELSE $3::float8 END,
  duration_ms=CASE WHEN $5 THEN duration_ms WHEN $6::float8 IS NOT NULL THEN $6::float8 WHEN $3::float8 IS NOT NULL THEN GREATEST(0,($3::float8-started_at)*1000) ELSE duration_ms END,
  event_count=event_count+1,total_bytes=total_bytes+$4,cost_usd=cost_usd+$7,tokens_in=tokens_in+$8,tokens_out=tokens_out+$9,model_calls=model_calls+$10,tool_calls=tool_calls+$11,errors=errors+$12,
  models=CASE WHEN $13='' OR $13=ANY(models) OR cardinality(models)>=20 THEN models ELSE array_append(models,$13::text) END WHERE id=$1`, rid, status, finished, size, keep, duration, r.cost, r.tokensIn, r.tokensOut, r.modelCalls, r.toolCalls, r.fails, r.model)
+	writes.Queue("COMMIT")
+	// After a failed statement PostgreSQL skips the rest of the pipeline,
+	// COMMIT included, and the deferred ROLLBACK ends the transaction.
+	var ordinal int64
+	br = conn.SendBatch(ctx, writes)
+	if newRun {
+		_, e = br.Exec()
+	}
+	if e == nil {
+		e = br.QueryRow().Scan(&ordinal)
+	}
+	if e == nil {
+		_, e = br.Exec()
+	}
+	if e == nil {
+		_, e = br.Exec()
+	}
+	if err := br.Close(); e == nil {
+		e = err
+	}
 	if e != nil {
 		return nil, e
 	}
-	if opts.Passive {
-		_, e = tx.Exec(ctx, "UPDATE arl.sessions SET last_seen=now() WHERE id=$1", sid)
-	} else {
-		_, e = tx.Exec(ctx, "UPDATE arl.sessions SET last_seen=now(),connected_until=now()+interval '50 seconds' WHERE id=$1", sid)
-	}
-	if e != nil {
-		return nil, e
-	}
-	if e = tx.Commit(ctx); e != nil {
-		return nil, e
-	}
+	committed = true
 	return M{"type": "ack", "event_id": clean["event_id"], "run_id": clean["run_id"], "trace_id": rid, "ordinal": ordinal, "duplicate": false}, nil
 }
 func Detail(ctx context.Context, s *store.Store, rid string) (M, error) {

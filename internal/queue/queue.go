@@ -36,7 +36,71 @@ type Queue struct {
 	Remote      Sender
 	URL         string
 	Concurrency int
+	// IdlePoll caps how long RunLocal sleeps between polls when no job is
+	// due. Enqueues and finished jobs in this process wake it immediately, so
+	// the cap only bounds the delay for retries, expired leases and jobs
+	// enqueued by another process.
+	IdlePoll time.Duration
+	sig      *signals
 }
+
+// signals is shared by every Scope of a Queue: in-process enqueues wake the
+// local worker and finished jobs wake their waiters, so an idle lab does not
+// keep querying PostgreSQL.
+type signals struct {
+	wake chan struct{}
+	mu   sync.Mutex
+	done map[string][]chan struct{}
+}
+
+func newSignals() *signals {
+	return &signals{wake: make(chan struct{}, 1), done: map[string][]chan struct{}{}}
+}
+func (s *signals) notify() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+func (s *signals) subscribe(id string) chan struct{} {
+	ch := make(chan struct{})
+	s.mu.Lock()
+	s.done[id] = append(s.done[id], ch)
+	s.mu.Unlock()
+	return ch
+}
+func (s *signals) unsubscribe(id string, ch chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.done[id]
+	for i, c := range list {
+		if c == ch {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(s.done, id)
+	} else {
+		s.done[id] = list
+	}
+}
+func (s *signals) finished(id string) {
+	s.mu.Lock()
+	list := s.done[id]
+	delete(s.done, id)
+	s.mu.Unlock()
+	for _, ch := range list {
+		close(ch)
+	}
+	// A finished job frees a slot and may unblock admission-limited trials.
+	s.notify()
+}
+
+const (
+	minPoll         = 200 * time.Millisecond
+	DefaultIdlePoll = time.Second
+)
 
 // Sender delivers job-reference message bodies and returns the indexes that
 // were accepted. The SQS implementation is left out with -tags arl_nosqs.
@@ -50,7 +114,7 @@ type SendFunc func(ctx context.Context, bodies []string) ([]int, error)
 func (f SendFunc) Send(ctx context.Context, bodies []string) ([]int, error) { return f(ctx, bodies) }
 
 func New(ctx context.Context, db *store.Store, url, region string, n int) (*Queue, error) {
-	q := &Queue{DB: db, URL: url, Concurrency: n}
+	q := &Queue{DB: db, URL: url, Concurrency: n, IdlePoll: DefaultIdlePoll, sig: newSignals()}
 	if url != "" {
 		remote, err := newSQS(ctx, url, region)
 		if err != nil {
@@ -61,7 +125,7 @@ func New(ctx context.Context, db *store.Store, url, region string, n int) (*Queu
 	return q, nil
 }
 func (q *Queue) Scope(project string) *Queue {
-	return &Queue{q.DB.Scope(project), q.Remote, q.URL, q.Concurrency}
+	return &Queue{q.DB.Scope(project), q.Remote, q.URL, q.Concurrency, q.IdlePoll, q.sig}
 }
 func (q *Queue) EnqueueBatch(ctx context.Context, items []Item) error {
 	for start := 0; start < len(items); start += 200 {
@@ -75,6 +139,7 @@ func (q *Queue) EnqueueBatch(ctx context.Context, items []Item) error {
 			return err
 		}
 	}
+	q.signals().notify()
 	return nil
 }
 func (q *Queue) Enqueue(ctx context.Context, kind string, payload M, key string, docs ...Doc) (string, error) {
@@ -101,7 +166,11 @@ func (q *Queue) Enqueue(ctx context.Context, kind string, payload M, key string,
 	if storedKind != kind || domain.Hash(storedPayload) != domain.Hash(payload) {
 		return "", store.ErrConflict
 	}
-	return id, tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	q.signals().notify()
+	return id, nil
 }
 
 // MutateAndEnqueue commits a state transition and its durable continuation together.
@@ -136,7 +205,19 @@ func (q *Queue) MutateAndEnqueue(ctx context.Context, kind, id string, fn func(M
 	if err != nil {
 		return nil, err
 	}
-	return data, tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	q.signals().notify()
+	return data, nil
+}
+
+// signals tolerates a Queue built without New (tests, tools).
+func (q *Queue) signals() *signals {
+	if q.sig == nil {
+		q.sig = newSignals()
+	}
+	return q.sig
 }
 
 func (q *Queue) Result(ctx context.Context, id string) (M, error) {
@@ -162,8 +243,16 @@ func (q *Queue) Result(ctx context.Context, id string) (M, error) {
 	}
 	return nil, nil
 }
+
+// Wait returns the job's result once it finishes. A job finished by this
+// process wakes the waiter at once; jobs run elsewhere (SQS/Lambda workers)
+// are polled with a backoff from 50 ms to 500 ms.
 func (q *Queue) Wait(ctx context.Context, id string) (M, error) {
-	t := time.NewTicker(150 * time.Millisecond)
+	sig := q.signals()
+	done := sig.subscribe(id)
+	defer sig.unsubscribe(id, done)
+	delay := 50 * time.Millisecond
+	t := time.NewTimer(delay)
 	defer t.Stop()
 	for {
 		r, e := q.Result(ctx, id)
@@ -173,7 +262,11 @@ func (q *Queue) Wait(ctx context.Context, id string) (M, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-done:
+			done = nil // closed; the next Result call sees the final state
 		case <-t.C:
+			delay = min(2*delay, 500*time.Millisecond)
+			t.Reset(delay)
 		}
 	}
 }
@@ -191,6 +284,7 @@ func (q *Queue) Process(ctx context.Context, id string, fn func(context.Context,
 	if err != nil || j == nil {
 		return err
 	}
+	defer q.signals().finished(id)
 	ctx, cancel := context.WithCancel(ctx)
 	stopped := make(chan struct{})
 	heartbeatDone := make(chan struct{})
@@ -355,39 +449,55 @@ func (q *Queue) Dispatch(ctx context.Context) {
 		}
 	}
 }
+
+// RunLocal runs due jobs in this process. It polls PostgreSQL every 200 ms
+// while work keeps arriving and backs off to IdlePoll when the queue is empty;
+// in-process enqueues and finished jobs wake it immediately.
 func (q *Queue) RunLocal(ctx context.Context, fn func(context.Context, *Job) (M, error)) error {
 	slots := make(chan struct{}, q.Concurrency)
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	t := time.NewTicker(200 * time.Millisecond)
+	idle := max(q.IdlePoll, minPoll)
+	wake := q.signals().wake
+	delay := minPoll
+	t := time.NewTimer(delay)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
-			ids, err := q.Pending(ctx, q.Concurrency)
-			if err != nil {
-				return err
-			}
-			for _, id := range ids {
-				select {
-				case slots <- struct{}{}:
-					wg.Add(1)
-					go func(id string) {
-						defer wg.Done()
-						defer func() { <-slots }()
-						if e := q.Process(ctx, id, fn); e != nil {
-							slog.Warn("async job will retry", "job_id", id)
-						}
-					}(id)
-				case <-ctx.Done():
-					return nil
-				}
+		case <-wake:
+		}
+		ids, err := q.Pending(ctx, q.Concurrency)
+		if err != nil {
+			return err
+		}
+		if len(ids) > 0 {
+			delay = minPoll
+		} else {
+			delay = min(2*delay, idle)
+		}
+		// Go 1.23+ timers: Reset needs no drain, a stale tick is discarded.
+		t.Reset(delay)
+		for _, id := range ids {
+			select {
+			case slots <- struct{}{}:
+				wg.Add(1)
+				go func(id string) {
+					defer wg.Done()
+					defer func() { <-slots }()
+					if e := q.Process(ctx, id, fn); e != nil {
+						slog.Warn("async job will retry", "job_id", id)
+					}
+				}(id)
+			case <-ctx.Done():
+				return nil
 			}
 		}
 	}
 }
+
 func JobID(body string) (string, error) {
 	var ref struct {
 		ID string `json:"job_id"`

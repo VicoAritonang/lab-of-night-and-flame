@@ -30,6 +30,10 @@ func Open(ctx context.Context, dsn string, max int) (*Store, error) {
 	cfg.MinConns = 0
 	cfg.MaxConnLifetime = 20 * time.Minute
 	cfg.MaxConnIdleTime = 90 * time.Second
+	// pgx pings every connection idle for over a second before handing it out,
+	// doubling the round trips of a lab that polls every few seconds. Connections
+	// idle past MaxConnIdleTime are closed anyway; ping only the long-quiet ones.
+	cfg.ShouldPing = func(_ context.Context, p pgxpool.ShouldPingParams) bool { return p.IdleDuration > 30*time.Second }
 	cfg.ConnConfig.ConnectTimeout = 10 * time.Second
 	// Neon transaction pooler: avoid connection-bound prepared statements.
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec

@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { api } from "../api";
-import { SignalPath } from "../charts/SignalPath";
 import { Sparkline } from "../charts/charts";
 import { A, Badge, Card, Empty, Icon, Labels, Loading, Stat, StatusBadge, useToast } from "../components/ui";
 import { ago, pct, usd } from "../format";
@@ -15,12 +14,6 @@ interface OverviewData {
   daily: { day: number; attempts: number; ok: number; cost: number }[];
   active: string[];
 }
-
-const DEMO_ARMS = [
-  { key: "a", label: "model A · temp 0", color: "var(--s1)" },
-  { key: "b", label: "model B · temp 0", color: "var(--s2)" },
-  { key: "c", label: "router", color: "var(--s3)" },
-];
 
 export default function Overview() {
   const { data, loading } = useApi<OverviewData>("/api/overview", { refreshMs: 4000, staleMs: 2000 });
@@ -62,11 +55,6 @@ export default function Overview() {
         <button className="btn" onClick={runDemo} disabled={busy || !datasets}><Icon name="bolt" />Run free demo</button>
         <A href="/router-lab" className="btn primary"><Icon name="models" />Open router lab</A>
       </div>
-
-      <Card title="Signal path" sub="How one measurement travels through the Lab. Each dot is a trial." graticule style={{ marginBottom: 14 }}>
-        <SignalPath demo arms={DEMO_ARMS}
-          readouts={{ dataset: `${t?.datasets ?? 0} snapshots`, scheduler: "seeded order", scorers: "private ref", gate: "CI vs plan" }} />
-      </Card>
 
       <div className="grid g4" style={{ marginBottom: 14 }}>
         <Stat label="Campaigns" value={t?.campaigns} foot={`${t?.experiments ?? 0} frozen plans · ${data?.active.length ?? 0} running`} />

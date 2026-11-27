@@ -83,3 +83,34 @@ func TestTrajectoryAndOutputChecks(t *testing.T) {
 		t.Fatal(schema)
 	}
 }
+
+// sensitiveKey must agree with the sensitive pattern it replaces.
+func TestSensitiveKeyMatchesPattern(t *testing.T) {
+	parts := []string{"", "a", "_", "-", "x", "api", "key", "token", "Token", "TOKEN", "_token", "api_key", "API-KEY", "apikey", "ApiKey", "password", "PassWord", "secret", "cookie", "Set-Cookie", "resume_hash", "authorization", "tokens", "token_", "my_token", "my-token", "api__key", "hash", "résumé", "ſecret", "tokeN", "Key"}
+	for _, a := range parts {
+		for _, b := range parts {
+			for _, c := range []string{"", "_x", "token", "_token", "X"} {
+				k := a + b + c
+				if got, want := sensitiveKey(k), sensitive.MatchString(k); got != want {
+					t.Fatalf("sensitiveKey(%q)=%v, pattern says %v", k, got, want)
+				}
+			}
+		}
+	}
+	long := strings.Repeat("a", 80) + "_token"
+	if !sensitiveKey(long) {
+		t.Fatal("long key not redacted")
+	}
+}
+
+func BenchmarkRedactResponse(b *testing.B) {
+	b.Setenv("OPENAI_API_KEY", "CANARY_SECRET_123")
+	rows := make([]any, 200)
+	for i := range rows {
+		rows[i] = M{"id": "trace_0123456789abcdef", "session_id": "session_abc", "name": "Support question", "status": "completed", "service": "support-agent", "lab": "agent", "duration_ms": 1234.5, "cost_usd": 0.0012, "tokens_in": 650, "tokens_out": 85, "models": []any{"gpt-4.1-mini"}, "tags": []any{"prod", "eu"}, "thread_id": "t1", "user_id": "u1", "source": "sdk", "verdict": "pass"}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		Redact(rows)
+	}
+}

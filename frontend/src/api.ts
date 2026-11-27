@@ -13,6 +13,11 @@ const authListeners = new Set<Listener>();
 export const onAuthRequired = (fn: Listener) => { authListeners.add(fn); return () => { authListeners.delete(fn); }; };
 
 async function parse(res: Response): Promise<any> {
+  return (await parseRaw(res)).data;
+}
+
+/** The parsed body and its text: callers compare the text to skip unchanged data. */
+async function parseRaw(res: Response): Promise<{ data: any; raw: string }> {
   const text = await res.text();
   let body: any = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
@@ -25,11 +30,13 @@ async function parse(res: Response): Promise<any> {
     const errs: string[] = Array.isArray(list) ? list.map((e: any) => (typeof e === "string" ? e : e.error ? `#${e.record ?? e.line}: ${e.error}` : JSON.stringify(e))) : [];
     throw new ApiError(res.status, msg, errs);
   }
-  return body;
+  return { data: body, raw: text };
 }
 
 export const api = {
   get: <T = any>(path: string, signal?: AbortSignal): Promise<T> => fetch(path, { signal, credentials: "same-origin" }).then(parse),
+  /** GET with the response text. The server's ETag lets the browser revalidate (304, no body). */
+  getRaw: <T = any>(path: string): Promise<{ data: T; raw: string }> => fetch(path, { credentials: "same-origin" }).then(parseRaw),
   post: <T = any>(path: string, body?: unknown): Promise<T> =>
     fetch(path, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }).then(parse),
   del: <T = any>(path: string): Promise<T> => fetch(path, { method: "DELETE", credentials: "same-origin" }).then(parse),

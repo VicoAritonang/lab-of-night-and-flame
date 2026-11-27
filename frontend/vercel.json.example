@@ -7,18 +7,12 @@
       "source": "/api/:path*",
       "destination": "https://YOUR-SYNC-DOMAIN/api/:path*"
     },
-    { "source": "/about", "destination": "/about/index.html" },
-    { "source": "/:workspace(playground|models|datasets|experiments|router-lab|agent-lab|settings)", "destination": "/:workspace/index.html" },
-    { "source": "/experiments/new", "destination": "/experiments/new/index.html" },
-    { "source": "/:path*", "destination": "/workspace.html" }
+    { "source": "/:path*", "destination": "/index.html" }
   ],
   "headers": [
     {
-      "source": "/api/:path*",
-      "headers": [
-        { "key": "Cache-Control", "value": "private, no-store" },
-        { "key": "X-Robots-Tag", "value": "noindex" }
-      ]
+      "source": "/(.*)",
+      "headers": [{ "key": "X-Robots-Tag", "value": "noindex, nofollow" }]
     }
   ]
 }

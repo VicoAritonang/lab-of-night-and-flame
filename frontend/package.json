@@ -5,9 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && node scripts/build-seo.mjs",
+    "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",
-    "test:seo": "node tests/seo_build.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

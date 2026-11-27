@@ -1,5 +1,2 @@
 User-agent: *
-Allow: /
-Disallow: /api/
-
-Sitemap: https://lab.vicoworks.com/sitemap.xml
+Disallow: /

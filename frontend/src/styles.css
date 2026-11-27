@@ -183,7 +183,7 @@
 * { box-sizing: border-box; }
 html, body, #root { min-height: 100%; }
 body {
-  margin: 0; background-color: var(--bench); background-image: var(--sky); background-attachment: fixed; color: var(--ink);
+  margin: 0; background-color: var(--bench); background-image: var(--sky); background-repeat: no-repeat; color: var(--ink);
   font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; font-feature-settings: "ss02";
 }
 a { color: var(--signal-ink); text-decoration: none; }
@@ -217,8 +217,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 /* ================================================================== shell */
 .shell { min-height: 100vh; display: flex; flex-direction: column; position: relative; z-index: 1; }
 .masthead {
-  position: sticky; top: 0; z-index: 30; background: color-mix(in srgb, var(--bench) 84%, transparent);
-  -webkit-backdrop-filter: blur(10px) saturate(1.2); backdrop-filter: blur(10px) saturate(1.2);
+  position: sticky; top: 0; z-index: 30; background: var(--bench);
   border-bottom: 1px solid var(--grat);
 }
 /* the gilded rule under the masthead, with a lozenge at its centre */
@@ -259,9 +258,6 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 .main { flex: 1; width: 100%; }
 .site-footer { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 16px 20px; border-top: 1px solid var(--grat); color: var(--muted); font: 11px var(--mono); }
-.about-copy { margin: 0 0 16px; color: var(--ink-2); }
-.about-steps { padding-left: 20px; margin: 0; }
-.about-steps li + li { margin-top: 8px; }
 .page section[id] { scroll-margin-top: 150px; }
 .page { padding: 26px 20px 80px; max-width: 1560px; margin: 0 auto; width: 100%; animation: page-in .4s var(--ease) both; }
 @keyframes page-in { from { opacity: 0; transform: translateY(4px); } }
@@ -409,8 +405,8 @@ table.t { width: 100%; border-collapse: collapse; font-size: 13px; }
 .empty-title { color: var(--ink); font-family: var(--display); font-weight: 600; font-size: 16px; letter-spacing: .05em; margin-bottom: 6px; }
 .spinner { width: 16px; height: 16px; border: 2px solid var(--grat); border-top-color: var(--signal); border-radius: 50%; animation: spin .7s linear infinite; display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.skeleton { background: linear-gradient(90deg, var(--plate-2), var(--plate-3), var(--plate-2)); background-size: 200% 100%; animation: shimmer 1.4s infinite; border-radius: 2px; }
-@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+/* opacity only: the compositor animates it without repainting */
+.skeleton { background: var(--plate-3); animation: pulse 1.4s ease-in-out infinite; border-radius: 2px; }
 .callout { border: 1px solid var(--grat); border-left: 3px solid var(--signal); background: var(--plate); padding: 10px 12px; border-radius: var(--r); font-size: 13px; }
 .callout.warn { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn-wash) 60%, var(--plate)); }
 .callout.bad { border-left-color: var(--bad); background: color-mix(in srgb, var(--bad-wash) 60%, var(--plate)); }
@@ -564,93 +560,12 @@ pre.code {
 .theme-switch:hover .ts-icon { opacity: 1; }
 .theme-switch.is-night:hover .ts-moon, .theme-switch.is-flame:hover .ts-flame { opacity: 0; }
 
-/* ================================================================== the sky (decorative, behind everything) */
-.sky { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
-.sky i { display: block; position: absolute; }
-.sky-night, .sky-flame { position: absolute; inset: 0; }
-.sky-night { display: none; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .sky-night { display: block; }
-  :root:not([data-theme="light"]) .sky-flame { display: none; }
-}
-:root[data-theme="dark"] .sky-night { display: block; }
-:root[data-theme="dark"] .sky-flame { display: none; }
-
-/* night: star fields (one element each, stars drawn as box-shadows), glints, moon, shooting star */
-.stars { top: 0; left: 0; border-radius: 50%; background: transparent; }
-.stars.far { width: 1px; height: 1px; animation: twinkle 7s ease-in-out infinite; }
-.stars.mid { width: 1.5px; height: 1.5px; animation: twinkle 4.6s ease-in-out -2s infinite; }
-.stars.near { width: 2px; height: 2px; animation: twinkle 3.2s ease-in-out -1s infinite; }
-@keyframes twinkle { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
-.nebula { inset: 0; background: radial-gradient(600px 300px at 18% 30%, rgba(120, 100, 255, .06), transparent 70%), radial-gradient(500px 260px at 70% 75%, rgba(80, 160, 255, .05), transparent 70%); }
-/* glintstone sparkles: a four-point star that flares and fades */
-.glint { width: 18px; height: 18px; transform: scale(var(--s)); opacity: 0; animation: glint var(--t) ease-in-out var(--d) infinite; }
-.glint::before, .glint::after { content: ""; position: absolute; left: 50%; top: 50%; border-radius: 1px; transform: translate(-50%, -50%); }
-.glint::before { width: 18px; height: 1.5px; background: linear-gradient(90deg, transparent, #dfe8ff, transparent); }
-.glint::after { width: 1.5px; height: 18px; background: linear-gradient(180deg, transparent, #dfe8ff, transparent); box-shadow: 0 0 6px 1px rgba(170, 200, 255, .5); }
-@keyframes glint { 0%, 70%, 100% { opacity: 0; transform: scale(calc(var(--s) * .4)) rotate(0deg); } 82% { opacity: 1; transform: scale(var(--s)) rotate(45deg); } }
-.moon { position: absolute; top: 30px; right: max(10px, 2.5vw); width: 160px; height: 160px; animation: moon-float 14s ease-in-out infinite; }
-.moon .moon-halo { transform-origin: 100px 100px; animation: halo 8s ease-in-out infinite; }
-@keyframes moon-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(6px); } }
-@keyframes halo { 0%, 100% { opacity: .75; transform: scale(.94); } 50% { opacity: 1; transform: scale(1.04); } }
-.shooting-star {
-  top: 14%; left: 62%; width: 140px; height: 1.5px; border-radius: 2px; opacity: 0;
-  background: linear-gradient(90deg, rgba(220, 230, 255, 0), rgba(220, 230, 255, .95)); transform: rotate(-24deg);
-  animation: shoot 13s linear 3s infinite;
-}
-@keyframes shoot {
-  0% { opacity: 0; transform: translate(0, 0) rotate(-24deg) scaleX(.3); }
-  1.5% { opacity: 1; }
-  6% { opacity: 0; transform: translate(-420px, 190px) rotate(-24deg) scaleX(1); }
-  100% { opacity: 0; transform: translate(-420px, 190px) rotate(-24deg); }
-}
-
-/* flame: sun with turning rays, rising embers, heat at the bottom edge */
-.sun { position: absolute; top: 58px; right: max(14px, 3vw); width: 190px; height: 190px; }
-.sun i { left: 50%; top: 50%; border-radius: 50%; transform: translate(-50%, -50%); }
-.sun-rays {
-  width: 190px; height: 190px; opacity: .55;
-  background: repeating-conic-gradient(from 0deg, rgba(255, 170, 60, .55) 0deg 3deg, transparent 3deg 15deg);
-  -webkit-mask: radial-gradient(circle, transparent 0 34%, #000 36%, transparent 70%); mask: radial-gradient(circle, transparent 0 34%, #000 36%, transparent 70%);
-  animation: rays 90s linear infinite;
-}
-.sun-corona { width: 130px; height: 130px; background: radial-gradient(circle, rgba(255, 190, 80, .55), rgba(255, 140, 40, 0) 70%); animation: corona 6s ease-in-out infinite; }
-.sun-disc {
-  width: 74px; height: 74px;
-  background: radial-gradient(circle at 40% 38%, #fffbe6 0%, #ffd77a 38%, #ffa23a 72%, #f0701c 100%);
-  box-shadow: 0 0 24px 6px rgba(255, 160, 60, .45), 0 0 60px 16px rgba(255, 130, 40, .2);
-}
-@keyframes rays { to { transform: translate(-50%, -50%) rotate(360deg); } }
-@keyframes corona { 0%, 100% { opacity: .7; transform: translate(-50%, -50%) scale(.92); } 50% { opacity: 1; transform: translate(-50%, -50%) scale(1.08); } }
-.ember {
-  bottom: -12px; border-radius: 50%; opacity: 0;
-  box-shadow: 0 0 6px 1px rgba(255, 130, 30, .65);
-  animation: rise var(--dur) linear var(--delay) infinite, flicker 1.3s ease-in-out infinite alternate;
-}
-@keyframes rise {
-  0% { transform: translate(0, 0); opacity: 0; }
-  8% { opacity: .95; }
-  70% { opacity: .7; }
-  100% { transform: translate(var(--drift), -96vh); opacity: 0; }
-}
-@keyframes flicker { from { filter: brightness(1); } to { filter: brightness(1.5); } }
-.heat {
-  left: 0; right: 0; bottom: 0; height: 220px;
-  background: linear-gradient(to top, rgba(255, 120, 30, .13), rgba(255, 160, 60, .05) 45%, transparent);
-  animation: heat 5s ease-in-out infinite;
-}
-@keyframes heat { 0%, 100% { opacity: .8; } 50% { opacity: 1; } }
-
 @media (max-width: 760px) {
-  .moon { width: 96px; height: 96px; top: 120px; opacity: .55; }
-  .sun { transform: scale(.55); transform-origin: top right; top: 110px; opacity: .6; }
   .brand-name { font-size: 14px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
-  /* the sky holds still: embers, glints and the shooting star stay out of sight instead of frozen mid-flight */
-  .ember, .shooting-star, .glint { display: none !important; }
 }
 
 /* Workbench (Postman-style scenario editor) */

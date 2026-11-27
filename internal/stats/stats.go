@@ -3,7 +3,6 @@ package stats
 import (
 	"go.vicoworks.com/agent-reliability-lab/internal/domain"
 	"math"
-	"math/rand"
 	"sort"
 )
 
@@ -35,6 +34,11 @@ func Percentile(xs []float64, p float64) any {
 	}
 	v := append([]float64{}, xs...)
 	sort.Float64s(v)
+	return percentileSorted(v, p)
+}
+
+// percentileSorted interpolates linearly within an already sorted sample.
+func percentileSorted(v []float64, p float64) float64 {
 	at := p * float64(len(v)-1)
 	i := int(at)
 	if i == len(v)-1 {
@@ -56,15 +60,51 @@ func Bootstrap(xs []float64, seed int64) M {
 	if len(xs) == 0 {
 		return Interval(nil, nil, nil, 0, "bootstrap_95")
 	}
-	r := rand.New(rand.NewSource(seed))
-	means := make([]float64, 2000)
-	for i := range means {
-		for range xs {
-			means[i] += xs[r.Intn(len(xs))]
-		}
-		means[i] /= float64(len(xs))
+	// The resampling stream (math/rand's Intn) is part of the reported
+	// result: stream reproduces it exactly, so a seed gives earlier reports.
+	if len(xs) >= 1<<31 {
+		return Interval(Mean(xs), nil, nil, len(xs), "bootstrap_95")
 	}
-	return Interval(Mean(xs), Percentile(means, 0.025), Percentile(means, 0.975), len(xs), "bootstrap_95")
+	r := newStream(seed, len(xs))
+	n := len(xs)
+	means := make([]float64, 2000)
+	idx := make([]int32, n)
+	ints, whole := integral(xs)
+	for i := range means {
+		r.fill(idx)
+		if whole {
+			// Pass/fail outcomes and paired differences are whole numbers:
+			// their float sums are exact in any order, so an integer
+			// accumulator gives bit-identical means faster.
+			var sum int64
+			for _, j := range idx {
+				sum += ints[j]
+			}
+			means[i] = float64(sum) / float64(n)
+		} else {
+			sum := 0.
+			for _, j := range idx {
+				sum += xs[j]
+			}
+			means[i] = sum / float64(n)
+		}
+	}
+	sort.Float64s(means)
+	return Interval(Mean(xs), percentileSorted(means, 0.025), percentileSorted(means, 0.975), n, "bootstrap_95")
+}
+
+// integral converts xs to integers when every value is a whole number small
+// enough that no resampled sum can exceed 2⁵³ (where float sums stay exact).
+func integral(xs []float64) ([]int64, bool) {
+	limit := float64(int64(1)<<53) / float64(len(xs))
+	out := make([]int64, len(xs))
+	for i, x := range xs {
+		if x != math.Trunc(x) || math.Abs(x) > limit {
+			return nil, false
+		}
+		out[i] = int64(x)
+	}
+	return out, true
 }
 func Paired(a, b []float64, seed int64) M {
 	if len(a) != len(b) || len(a) == 0 {
@@ -106,10 +146,25 @@ func PassK(n, c, k int) any {
 	}
 	return 1 - p
 }
+
+var summaryQuantiles = [...]struct {
+	key string
+	p   float64
+}{{"min", 0}, {"p50", 0.5}, {"p90", 0.9}, {"p95", 0.95}, {"p99", 0.99}, {"max", 1}}
+
+// Summary sorts the sample once for all quantiles.
 func Summary(xs []float64) M {
 	m := M{"n": len(xs), "mean": Mean(xs)}
-	for key, p := range map[string]float64{"min": 0, "p50": 0.5, "p90": 0.9, "p95": 0.95, "p99": 0.99, "max": 1} {
-		m[key] = Percentile(xs, p)
+	if len(xs) == 0 {
+		for _, q := range summaryQuantiles {
+			m[q.key] = nil
+		}
+		return m
+	}
+	v := append([]float64{}, xs...)
+	sort.Float64s(v)
+	for _, q := range summaryQuantiles {
+		m[q.key] = percentileSorted(v, q.p)
 	}
 	return m
 }
@@ -117,7 +172,13 @@ func Histogram(xs []float64) M {
 	if len(xs) == 0 {
 		return M{"edges": []float64{}, "counts": []int{}}
 	}
-	max := domain.Num(Percentile(xs, 1))
+	// The largest non-NaN value (what sorting would put last), in one pass.
+	max := math.NaN()
+	for _, x := range xs {
+		if !math.IsNaN(x) && (math.IsNaN(max) || x > max) {
+			max = x
+		}
+	}
 	if max <= 0 {
 		max = 1
 	}
@@ -135,30 +196,47 @@ func Histogram(xs []float64) M {
 	}
 	return M{"edges": edges, "counts": counts}
 }
+
+// Pareto returns the ids of the points no other point dominates (x no larger
+// and y no smaller, one of them strictly), ordered by x. Sorting by x and
+// sweeping the best y seen so far makes it O(n log n).
 func Pareto(points []M) []string {
+	type pt struct {
+		id   string
+		x, y float64
+		at   int
+	}
+	pts := make([]pt, 0, len(points))
 	out := []string{}
-	for _, p := range points {
-		dominated := false
-		for _, q := range points {
-			if domain.Num(q["x"]) <= domain.Num(p["x"]) && domain.Num(q["y"]) >= domain.Num(p["y"]) && (domain.Num(q["x"]) < domain.Num(p["x"]) || domain.Num(q["y"]) > domain.Num(p["y"])) {
-				dominated = true
-				break
-			}
-		}
-		if !dominated {
-			out = append(out, domain.Str(p["id"]))
+	nanX := []string{}
+	for i, p := range points {
+		q := pt{domain.Str(p["id"]), domain.Num(p["x"]), domain.Num(p["y"]), i}
+		if math.IsNaN(q.x) {
+			// Never compares, so it neither dominates nor is dominated.
+			nanX = append(nanX, q.id)
+		} else {
+			pts = append(pts, q)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		get := func(id string) float64 {
-			for _, p := range points {
-				if p["id"] == id {
-					return domain.Num(p["x"])
-				}
+	sort.SliceStable(pts, func(i, j int) bool { return pts[i].x < pts[j].x })
+	best := math.Inf(-1) // max y among points with a strictly smaller x
+	for i := 0; i < len(pts); {
+		j, groupBest := i, math.Inf(-1)
+		for ; j < len(pts) && pts[j].x == pts[i].x; j++ {
+			if pts[j].y > groupBest {
+				groupBest = pts[j].y
 			}
-			return 0
 		}
-		return get(out[i]) < get(out[j])
-	})
-	return out
+		for _, p := range pts[i:j] {
+			// NaN y is never dominated; the comparisons below are false for it.
+			if !(best >= p.y) && !(groupBest > p.y) {
+				out = append(out, p.id)
+			}
+		}
+		if groupBest > best {
+			best = groupBest
+		}
+		i = j
+	}
+	return append(out, nanX...)
 }

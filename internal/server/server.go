@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"go.vicoworks.com/agent-reliability-lab/internal/queue"
 	"go.vicoworks.com/agent-reliability-lab/internal/store"
 	"go.vicoworks.com/agent-reliability-lab/internal/tracelab"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -230,9 +232,39 @@ func (s *Server) route(pattern string, handler func(*Request) (any, error)) {
 			return
 		}
 		if value != nil {
-			writeJSON(w, 200, tracelab.Redact(value))
+			if r.Method == http.MethodGet {
+				writeCacheable(w, r, tracelab.Redact(value))
+			} else {
+				writeJSON(w, 200, tracelab.Redact(value))
+			}
 		}
 	})
+}
+
+var etagSeed = maphash.MakeSeed()
+
+// writeCacheable answers a GET with an ETag, and with 304 and no body when the
+// client already holds that representation. The UI polls many endpoints whose
+// data rarely changes; a 304 spares the transfer, the JSON parse and the
+// re-render. "private, no-cache" lets the browser keep the body but revalidate
+// it on every request.
+func writeCacheable(w http.ResponseWriter, r *http.Request, value any) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(value); err != nil {
+		writeError(w, err)
+		return
+	}
+	tag := `W/"` + strconv.FormatUint(maphash.Bytes(etagSeed, buf.Bytes()), 36) + `"`
+	h := w.Header()
+	h.Set("ETag", tag)
+	h.Set("Cache-Control", "private, no-cache")
+	if match := r.Header.Get("If-None-Match"); match != "" && strings.Contains(match, tag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	h.Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, _ = w.Write(buf.Bytes())
 }
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")

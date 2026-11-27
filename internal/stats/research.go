@@ -69,13 +69,18 @@ func CohenH(p1, p2 float64) float64 {
 	return 2*math.Asin(math.Sqrt(p2)) - 2*math.Asin(math.Sqrt(p1))
 }
 
+// Coefficients of Acklam's inverse normal CDF approximation.
+var (
+	nqA = [...]float64{-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00}
+	nqB = [...]float64{-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01}
+	nqC = [...]float64{-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00, -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00}
+	nqD = [...]float64{7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00}
+)
+
 // normalQuantile is the inverse standard normal CDF (Acklam's algorithm,
 // relative error below 1.2e-9).
 func normalQuantile(p float64) float64 {
-	a := []float64{-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00}
-	b := []float64{-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01}
-	c := []float64{-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00, -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00}
-	d := []float64{7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00}
+	a, b, c, d := &nqA, &nqB, &nqC, &nqD
 	switch {
 	case p <= 0:
 		return math.Inf(-1)
@@ -158,15 +163,38 @@ func CohenKappa(a, b []string) any {
 // KrippendorffAlpha measures agreement among any number of raters with
 // missing ratings. units[i] holds the ratings given to item i. interval=true
 // uses squared differences (scales); false treats values as nominal labels.
+//
+// The disagreement sums over all ordered pairs have closed forms, so the cost
+// is linear in the number of ratings instead of quadratic:
+//
+//	interval: Σ_{i≠j} (v_i−v_j)² = 2n·Σ (v_i−v̄)²
+//	nominal:  Σ_{i≠j} [v_i≠v_j] = n² − Σ_c n_c²
 func KrippendorffAlpha(units [][]float64, interval bool) any {
-	delta := func(a, b float64) float64 {
+	pairs := func(v []float64) float64 {
+		n := float64(len(v))
 		if interval {
-			return (a - b) * (a - b)
+			mean := 0.
+			for _, x := range v {
+				mean += x
+			}
+			mean /= n
+			ss := 0.
+			for _, x := range v {
+				ss += (x - mean) * (x - mean)
+			}
+			return 2 * n * ss
 		}
-		if a == b {
-			return 0
+		// NaN keys never collide, so each NaN counts as its own label, like
+		// the pairwise definition (NaN ≠ NaN).
+		counts := make(map[float64]float64, len(v))
+		for _, x := range v {
+			counts[x]++
 		}
-		return 1
+		same := 0.
+		for _, c := range counts {
+			same += c * c
+		}
+		return n*n - same
 	}
 	values := []float64{}
 	observed, pairable := 0., 0.
@@ -177,27 +205,13 @@ func KrippendorffAlpha(units [][]float64, interval bool) any {
 		}
 		pairable += m
 		values = append(values, u...)
-		for i := range u {
-			for j := range u {
-				if i != j {
-					observed += delta(u[i], u[j]) / (m - 1)
-				}
-			}
-		}
+		observed += pairs(u) / (m - 1)
 	}
 	n := float64(len(values))
 	if n < 2 {
 		return nil
 	}
-	expected := 0.
-	for i := range values {
-		for j := range values {
-			if i != j {
-				expected += delta(values[i], values[j])
-			}
-		}
-	}
-	expected /= n * (n - 1)
+	expected := pairs(values) / (n * (n - 1))
 	if expected == 0 {
 		return 1.
 	}

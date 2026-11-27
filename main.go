@@ -97,6 +97,9 @@ func main() {
 	}
 	if cfg.EmbeddedWorker {
 		worker := engine.New(db, app.Q, cfg)
+		// Every enqueue happens in this process and wakes the worker at once;
+		// the idle poll only picks up retries and expired leases.
+		app.Q.IdlePoll = 5 * time.Second
 		go func() {
 			if err := app.Q.RunLocal(ctx, worker.Handle); err != nil {
 				slog.Error("embedded worker stopped unexpectedly")

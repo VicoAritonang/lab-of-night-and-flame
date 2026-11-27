@@ -30,6 +30,7 @@ func (s *Server) traceRoutes() {
 		if err = r.DB.Put(r.R.Context(), "settings", "agent_lab", cfg); err != nil {
 			return nil, err
 		}
+		tracelab.InvalidateConfig(r.DB.Project)
 		return cfg, nil
 	})
 	s.route("GET /api/agent-lab/connection.md", func(r *Request) (any, error) {

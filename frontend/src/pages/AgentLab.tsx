@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { demoTrace, labWebSocketURL, LabRun, LabStatus, RunDetail, TraceEvent } from "../agentLab";
 import { FeedbackPanel } from "../components/Feedback";
@@ -72,7 +72,12 @@ function Graph({ events, onSelect }: { events: TraceEvent[]; onSelect: (e: Trace
 }
 
 function RunView({ id }: { id: string }) {
-  const { data: run, error } = useApi<RunDetail>(`/api/agent-lab/runs/${id}`, { refreshMs: 1600 });
+  // A finished run only gains late events (OpenTelemetry spans exported after their root): poll it slowly.
+  const [finished, setFinished] = useState(false);
+  const { data: run, error } = useApi<RunDetail>(`/api/agent-lab/runs/${id}`, { refreshMs: finished ? 10000 : 1600 });
+  const finishedRef = useRef(finished);
+  finishedRef.current = finished;
+  useEffect(() => setFinished(!!run && run.status !== "running"), [run?.status]);
   const [events, setEvents] = useState<TraceEvent[]>([]);
   const [eventError, setEventError] = useState<Error | null>(null);
   const [selected, setSelected] = useState<TraceEvent | null>(null);
@@ -92,22 +97,31 @@ function RunView({ id }: { id: string }) {
     catch (e) { toast((e as Error).message, "bad"); } finally { setOpening(false); }
   };
   useEffect(() => {
-    let disposed = false, timer = 0, after = 0;
+    // Tail the event log: 1.2 s while events arrive, backing off while it is quiet; paused in hidden tabs.
+    let disposed = false, timer = 0, after = 0, delay = 1200, busy = false;
     async function poll() {
+      timer = 0;
+      if (document.hidden || busy) return;
+      busy = true;
+      let received = false;
       try {
         let more = true;
         while (more && !disposed) {
           const res = await api.get<{ items: TraceEvent[]; has_more: boolean }>(`/api/agent-lab/runs/${id}/events?after=${after}&limit=1000`);
           if (disposed) return;
-          if (res.items.length) { after = res.items[res.items.length - 1].ordinal; setEvents((old) => [...old, ...res.items]); }
+          if (res.items.length) { received = true; after = res.items[res.items.length - 1].ordinal; setEvents((old) => [...old, ...res.items]); }
           more = res.has_more;
         }
         setEventError(null);
       } catch (e) { if (!disposed) setEventError(e as Error); }
-      if (!disposed) timer = window.setTimeout(poll, 1200);
+      busy = false;
+      delay = received ? 1200 : Math.min(delay * 1.5, finishedRef.current ? 15000 : 5000);
+      if (!disposed) timer = window.setTimeout(poll, delay);
     }
+    const visible = () => { if (!document.hidden && !busy) { clearTimeout(timer); delay = 1200; poll(); } };
     poll();
-    return () => { disposed = true; clearTimeout(timer); };
+    document.addEventListener("visibilitychange", visible);
+    return () => { disposed = true; clearTimeout(timer); document.removeEventListener("visibilitychange", visible); };
   }, [id]);
   const visible = cursor === null ? events : events.slice(0, cursor);
   const filtered = useMemo(() => visible.filter((e) => (!phase || e.phase === phase) && (!query || `${e.event} ${e.span_id || ""} ${pretty(e.data)}`.toLowerCase().includes(query.toLowerCase()))), [visible, phase, query]);
@@ -170,11 +184,11 @@ function RunView({ id }: { id: string }) {
 export default function AgentLab() {
   const { query } = useLocation();
   const chosen = query.get("run") || "";
-  const { data: status, error: statusError, reload: refreshStatus } = useApi<LabStatus>("/api/agent-lab/status", { refreshMs: 2000 });
-  const { data: sessions, reload: refreshSessions } = useApi<any[]>("/api/agent-lab/sessions", { refreshMs: 2500 });
+  const { data: status, error: statusError, reload: refreshStatus } = useApi<LabStatus>("/api/agent-lab/status", { refreshMs: 3000 });
+  const { data: sessions, reload: refreshSessions } = useApi<any[]>("/api/agent-lab/sessions", { refreshMs: 5000 });
   const [serviceFilter, setServiceFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
-  const { data: runs, error: runsError, reload: refreshRuns } = useApi<LabRun[]>(`/api/agent-lab/runs?limit=200&service_name=${encodeURIComponent(serviceFilter)}&status=${statusFilter}`, { refreshMs: 1600 });
+  const { data: runs, error: runsError, reload: refreshRuns } = useApi<LabRun[]>(`/api/agent-lab/runs?limit=200&service_name=${encodeURIComponent(serviceFilter)}&status=${statusFilter}`, { refreshMs: 2000 });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<Error | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);

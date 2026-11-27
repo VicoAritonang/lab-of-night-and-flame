@@ -1,11 +1,8 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api, onAuthRequired } from "./api";
-import { Sky } from "./components/Sky";
 import { A, Icon, Loading, Logo, Modal, ThemeSwitch, ToastProvider } from "./components/ui";
 import { useApi, useFeatures, useLocalState } from "./hooks";
 import { match, navigate, useLocation } from "./router";
-import About from "./pages/About";
-import { updateMetadata } from "./seo";
 
 const Overview = lazy(() => import("./pages/Overview"));
 const Playground = lazy(() => import("./pages/Playground"));
@@ -28,7 +25,6 @@ const Perf = lazy(() => import("./pages/Perf"));
 /** `feature` names the server module (ARL_FEATURES) a page needs; pages without one are core. */
 type Route = { pattern: string; render: (p: Record<string, string>) => JSX.Element; section: string; feature?: string };
 const ROUTES: Route[] = [
-  { pattern: "/about", render: () => <About />, section: "/about" },
   { pattern: "/", render: () => <Overview />, section: "/", feature: "experiments" },
   { pattern: "/playground", render: () => <Playground />, section: "/playground", feature: "playground" },
   { pattern: "/models", render: () => <Models />, section: "/models" },
@@ -101,7 +97,6 @@ function Login({ onDone }: { onDone: () => void }) {
 
 export default function App() {
   const { path } = useLocation();
-  useEffect(() => updateMetadata(path), [path]);
   const [needAuth, setNeedAuth] = useState(false);
   useEffect(() => onAuthRequired(() => setNeedAuth(true)), []);
   const { data: health } = useApi<{ version: string; active_campaigns: number; auth_required: boolean }>("/api/health", { refreshMs: 5000, staleMs: 2000 });
@@ -115,7 +110,6 @@ export default function App() {
   useEffect(() => { if (home && keys[0]) navigate(keys[0].to, true); }, [home, keys[0]?.to]);
   return (
     <ToastProvider>
-      <Sky />
       <div className="shell">
         <header className="masthead">
           <div className="masthead-row">
@@ -139,7 +133,7 @@ export default function App() {
             {route && !on(route.feature) ? (home ? <Loading rows={3} /> : <Disabled feature={route.feature!} />) : route ? <div key={path}>{route.render(params)}</div> : <div className="page"><h1 className="page-title">No such page</h1><A href="/">Back to the bench</A></div>}
           </Suspense>
         </main>
-        <footer className="site-footer"><span>Lab Vico Aritonang · Vicoworks</span><A href="/about">About the lab</A></footer>
+        <footer className="site-footer"><span>Agent Reliability Lab · v{health?.version ?? ""}</span><a href="https://github.com/VicoAritonang/lab-of-night-and-flame#readme" target="_blank" rel="noreferrer">Documentation</a></footer>
       </div>
       {needAuth && <Login onDone={() => { setNeedAuth(false); location.reload(); }} />}
     </ToastProvider>

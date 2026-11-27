@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 
-/** Stale-while-revalidate cache shared across components: instant back-navigation, background refresh. */
-const cache = new Map<string, { data: any; ts: number }>();
-const inflight = new Map<string, Promise<any>>();
+/** Stale-while-revalidate cache shared across components: instant back-navigation, background refresh.
+ * `raw` is the response text: an identical refresh keeps the cached object, so React skips the render. */
+const cache = new Map<string, { data: any; raw: string; ts: number }>();
+const inflight = new Map<string, Promise<{ data: any; raw: string }>>();
 
 export function invalidate(prefix: string) {
   for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k);
 }
 
+/**
+ * Fetches `path` and, with `refreshMs`, keeps it fresh. Polling adapts: every refresh that returns the same
+ * data stretches the interval (up to 4× `refreshMs`), a change snaps it back, and nothing is fetched while the
+ * tab is hidden.
+ */
 export function useApi<T>(path: string | null, opts: { refreshMs?: number; staleMs?: number } = {}) {
   const { refreshMs, staleMs = 15000 } = opts;
   const cached = path ? cache.get(path) : undefined;
@@ -18,18 +24,24 @@ export function useApi<T>(path: string | null, opts: { refreshMs?: number; stale
   const pathRef = useRef(path);
   pathRef.current = path;
 
-  const load = useCallback(async (force = false) => {
-    if (!path) return;
+  /** Resolves to whether the data changed. */
+  const load = useCallback(async (force = false): Promise<boolean> => {
+    if (!path) return false;
     const hit = cache.get(path);
-    if (hit && !force && Date.now() - hit.ts < staleMs) { setData(hit.data); setLoading(false); return; }
+    if (hit && !force && Date.now() - hit.ts < staleMs) { setData(hit.data); setLoading(false); return false; }
     try {
       let p = inflight.get(path);
-      if (!p) { p = api.get<T>(path); inflight.set(path, p); }
-      const d = await p;
-      cache.set(path, { data: d, ts: Date.now() });
+      if (!p) { p = api.getRaw(path); inflight.set(path, p); }
+      const r = await p;
+      const prev = cache.get(path);
+      const same = prev?.raw === r.raw;
+      const d = same ? prev!.data : r.data;
+      cache.set(path, { data: d, raw: r.raw, ts: Date.now() });
       if (pathRef.current === path) { setData(d); setError(null); }
+      return !same;
     } catch (e) {
       if (pathRef.current === path) setError(e as Error);
+      return false;
     } finally {
       inflight.delete(path);
       if (pathRef.current === path) setLoading(false);
@@ -46,8 +58,26 @@ export function useApi<T>(path: string | null, opts: { refreshMs?: number; stale
 
   useEffect(() => {
     if (!refreshMs || !path) return;
-    const id = window.setInterval(() => { if (!document.hidden) load(true); }, refreshMs);
-    return () => window.clearInterval(id);
+    let timer = 0, delay = refreshMs, busy = false, stopped = false;
+    const tick = async () => {
+      timer = 0;
+      if (document.hidden || busy) return; // visibilitychange restarts the loop
+      busy = true;
+      const changed = await load(true);
+      busy = false;
+      if (stopped) return;
+      delay = changed ? refreshMs : Math.min(Math.round(delay * 1.5), refreshMs * 4);
+      timer = window.setTimeout(tick, delay);
+    };
+    const visible = () => {
+      if (document.hidden || busy) return;
+      clearTimeout(timer);
+      delay = refreshMs;
+      tick();
+    };
+    timer = window.setTimeout(tick, refreshMs);
+    document.addEventListener("visibilitychange", visible);
+    return () => { stopped = true; clearTimeout(timer); document.removeEventListener("visibilitychange", visible); };
   }, [refreshMs, path, load]);
 
   return { data, error, loading, reload: () => load(true), setData };
